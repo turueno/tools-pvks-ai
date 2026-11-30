@@ -1,6 +1,7 @@
 // src/context/AccessGuardContext.jsx
 import React, { createContext, useContext, useState, useEffect, useMemo } from 'react';
 import { validateClientToken } from '../logic/security/accessTokensEngine.js';
+import { validateCloudToken } from '../logic/sync/pvksSyncClient.js';
 
 const AccessGuardContext = createContext(null);
 
@@ -59,6 +60,21 @@ export function AccessGuardProvider({ children }) {
       tokenData: null
     };
   });
+
+  // Verificación criptográfica asíncrona contra el servidor (firma JWT y revocación inmediata en BD)
+  useEffect(() => {
+    if (!tokenParam) return;
+    validateCloudToken(tokenParam).then(cloudRes => {
+      if (cloudRes && cloudRes.success && cloudRes.valid === false) {
+        setGuardState(prev => ({
+          ...prev,
+          isClientMode: true,
+          isBlocked: true,
+          blockReason: cloudRes.mensaje || 'Este enlace ha sido revocado o su firma criptográfica no es válida.'
+        }));
+      }
+    }).catch(() => {});
+  }, [tokenParam]);
 
   const value = useMemo(() => ({
     ...guardState,

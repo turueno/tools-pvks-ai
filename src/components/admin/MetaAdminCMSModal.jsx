@@ -1,7 +1,13 @@
 // src/components/admin/MetaAdminCMSModal.jsx
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import { useSuiteDictionary } from '../../context/useSuiteDictionary.js';
 import { UI_DICTIONARY_DEFAULTS, DICTIONARY_SECTIONS } from '../../data/uiDictionaryDefaults.js';
+import {
+  fetchCaptchaChallenge,
+  setupMfaOnServer,
+  verifyAndToggleMfaOnServer,
+  fetchAuthSecurityStatus
+} from '../../logic/sync/pvksSyncClient.js';
 
 export default function MetaAdminCMSModal() {
   const {
@@ -22,10 +28,48 @@ export default function MetaAdminCMSModal() {
   const [searchQuery, setSearchQuery] = useState('');
   const [activeTab, setActiveTab] = useState('dictionary'); // 'dictionary' | 'security'
 
-  // Formulario de cambio de contraseña
+  // Formulario de cambio de contraseña (con CAPTCHA y política de 14+ caracteres)
   const [newPass, setNewPass] = useState('');
   const [confirmPass, setConfirmPass] = useState('');
+  const [passCaptcha, setPassCaptcha] = useState(null);
+  const [passCaptchaAnswer, setPassCaptchaAnswer] = useState('');
   const [passMsg, setPassMsg] = useState({ type: '', text: '' });
+
+  // Configuración MFA TOTP (Requisito 6.6)
+  const [mfaEnabled, setMfaEnabled] = useState(false);
+  const [mfaSetupData, setMfaSetupData] = useState(null);
+  const [mfaVerifyCode, setMfaVerifyCode] = useState('');
+  const [mfaMsg, setMfaMsg] = useState({ type: '', text: '' });
+
+  const loadSecurityTabState = useCallback(async () => {
+    const ch = await fetchCaptchaChallenge();
+    if (ch && ch.success) {
+      setPassCaptcha(ch);
+      setPassCaptchaAnswer('');
+    }
+    const st = await fetchAuthSecurityStatus();
+    if (st && st.success) {
+      setMfaEnabled(Boolean(st.mfaEnabled));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isMetaCMSOpen || activeTab !== 'security') return;
+    let active = true;
+    Promise.all([fetchCaptchaChallenge(), fetchAuthSecurityStatus()]).then(([ch, st]) => {
+      if (!active) return;
+      if (ch && ch.success) {
+        setPassCaptcha(ch);
+        setPassCaptchaAnswer('');
+      }
+      if (st && st.success) {
+        setMfaEnabled(Boolean(st.mfaEnabled));
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [isMetaCMSOpen, activeTab]);
 
   // Formulario de nueva clave personalizada
   const [showAddKey, setShowAddKey] = useState(false);
@@ -140,20 +184,55 @@ export default function MetaAdminCMSModal() {
     e.target.value = '';
   };
 
-  const handlePassSubmit = (e) => {
+  const handlePassSubmit = async (e) => {
     e.preventDefault();
     setPassMsg({ type: '', text: '' });
     if (newPass !== confirmPass) {
       setPassMsg({ type: 'error', text: 'Las contraseñas no coinciden.' });
       return;
     }
-    const res = updateMasterPass(newPass);
+    if (!passCaptcha?.captchaToken || !passCaptchaAnswer.trim()) {
+      setPassMsg({ type: 'error', text: 'Por favor resuelva la verificación CAPTCHA.' });
+      return;
+    }
+    const res = await updateMasterPass(newPass, {
+      captchaToken: passCaptcha.captchaToken,
+      captchaAnswer: passCaptchaAnswer.trim()
+    });
     if (res.success) {
-      setPassMsg({ type: 'success', text: '✅ Contraseña maestra actualizada correctamente.' });
+      setPassMsg({ type: 'success', text: '✅ Contraseña maestra actualizada con hash PBKDF2-SHA512.' });
       setNewPass('');
       setConfirmPass('');
+      loadSecurityTabState();
     } else {
       setPassMsg({ type: 'error', text: res.error || 'Error al actualizar.' });
+      loadSecurityTabState();
+    }
+  };
+
+  const handleInitMfaSetup = async () => {
+    setMfaMsg({ type: '', text: '' });
+    const res = await setupMfaOnServer();
+    if (res && res.success) {
+      setMfaSetupData(res);
+    } else {
+      setMfaMsg({ type: 'error', text: res?.error || 'Error al generar secreto MFA.' });
+    }
+  };
+
+  const handleVerifyMfa = async (enableFlag) => {
+    setMfaMsg({ type: '', text: '' });
+    const res = await verifyAndToggleMfaOnServer({
+      code: mfaVerifyCode.trim(),
+      enable: enableFlag
+    });
+    if (res && res.success) {
+      setMfaEnabled(Boolean(res.mfaEnabled));
+      setMfaSetupData(null);
+      setMfaVerifyCode('');
+      setMfaMsg({ type: 'success', text: res.message || 'Estado MFA actualizado.' });
+    } else {
+      setMfaMsg({ type: 'error', text: res?.error || 'Código TOTP inválido.' });
     }
   };
 
@@ -665,39 +744,39 @@ export default function MetaAdminCMSModal() {
             </div>
           </>
         ) : (
-          /* Tab de Seguridad y Contraseña */
-          <div style={{ flex: 1, padding: '2.5rem', maxWidth: '500px', margin: '0 auto', width: '100%' }}>
-            <div style={{ backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: '12px', padding: '1.75rem' }}>
-              <h3 style={{ fontSize: '1.2rem', fontWeight: 800, color: '#191919', marginTop: 0 }}>
-                Cambiar Contraseña Maestra de Meta-Admin
+          /* Tab de Seguridad, Contraseña PBKDF2 (14+ chars), CAPTCHA y MFA TOTP */
+          <div style={{ flex: 1, padding: '2rem', maxWidth: '860px', margin: '0 auto', width: '100%', overflowY: 'auto', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '1.5rem', alignItems: 'start' }}>
+            <div style={{ backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: '12px', padding: '1.5rem' }}>
+              <h3 style={{ fontSize: '1.1rem', fontWeight: 800, color: '#191919', marginTop: 0 }}>
+                Cambiar Contraseña Maestra (PBKDF2)
               </h3>
-              <p style={{ fontSize: '0.85rem', color: '#64748B', lineHeight: 1.45 }}>
-                Esta contraseña protege las capacidades de edición estructural de la Suite contra modificaciones accidentales por parte de clientes o usuarios generales.
+              <p style={{ fontSize: '0.8rem', color: '#64748B', lineHeight: 1.45 }}>
+                Requisitos de seguridad: <strong>mínimo 14 caracteres</strong>, incluir mayúsculas, minúsculas, números y caracteres especiales.
               </p>
 
-              <form onSubmit={handlePassSubmit} style={{ marginTop: '1.5rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+              <form onSubmit={handlePassSubmit} style={{ marginTop: '1rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
                 <div>
-                  <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 700, color: '#334155', marginBottom: '4px' }}>
-                    Nueva Contraseña:
+                  <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 700, color: '#334155', marginBottom: '4px' }}>
+                    Nueva Contraseña Segura (14+ caracteres):
                   </label>
                   <input
                     type="password"
                     value={newPass}
                     onChange={(e) => setNewPass(e.target.value)}
-                    placeholder="Mínimo 4 caracteres..."
+                    placeholder="Ej. Pvks#Spirit2026!Sec"
                     style={{
                       width: '100%',
                       padding: '8px 12px',
                       borderRadius: '6px',
                       border: '1px solid #CBD5E1',
-                      fontSize: '0.9rem',
+                      fontSize: '0.88rem',
                       boxSizing: 'border-box'
                     }}
                   />
                 </div>
 
                 <div>
-                  <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 700, color: '#334155', marginBottom: '4px' }}>
+                  <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 700, color: '#334155', marginBottom: '4px' }}>
                     Confirmar Nueva Contraseña:
                   </label>
                   <input
@@ -710,14 +789,35 @@ export default function MetaAdminCMSModal() {
                       padding: '8px 12px',
                       borderRadius: '6px',
                       border: '1px solid #CBD5E1',
-                      fontSize: '0.9rem',
+                      fontSize: '0.88rem',
                       boxSizing: 'border-box'
                     }}
                   />
                 </div>
 
+                <div style={{ backgroundColor: '#FFFFFF', padding: '10px', borderRadius: '8px', border: '1px solid #CBD5E1' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                    <span style={{ fontSize: '0.74rem', fontWeight: 800, color: '#334155' }}>CAPTCHA de Verificación:</span>
+                    <button type="button" onClick={loadSecurityTabState} style={{ background: 'none', border: 'none', color: '#0284C7', fontSize: '0.72rem', fontWeight: 700, cursor: 'pointer' }}>
+                      🔄 Nuevo
+                    </button>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    {passCaptcha?.imageDataUrl && (
+                      <img src={passCaptcha.imageDataUrl} alt="CAPTCHA" style={{ height: '38px', borderRadius: '6px' }} />
+                    )}
+                    <input
+                      type="text"
+                      value={passCaptchaAnswer}
+                      onChange={(e) => setPassCaptchaAnswer(e.target.value)}
+                      placeholder="Resultado"
+                      style={{ flex: 1, padding: '7px 10px', borderRadius: '6px', border: '1px solid #CBD5E1', fontSize: '0.85rem', fontWeight: 700 }}
+                    />
+                  </div>
+                </div>
+
                 {passMsg.text && (
-                  <div style={{ fontSize: '0.82rem', fontWeight: 600, color: passMsg.type === 'error' ? '#EF4444' : '#10B981' }}>
+                  <div style={{ fontSize: '0.8rem', fontWeight: 600, color: passMsg.type === 'error' ? '#EF4444' : '#10B981' }}>
                     {passMsg.text}
                   </div>
                 )}
@@ -731,14 +831,107 @@ export default function MetaAdminCMSModal() {
                     padding: '10px',
                     borderRadius: '8px',
                     fontWeight: 700,
-                    fontSize: '0.88rem',
-                    cursor: 'pointer',
-                    marginTop: '0.5rem'
+                    fontSize: '0.86rem',
+                    cursor: 'pointer'
                   }}
                 >
                   Actualizar Contraseña Maestra
                 </button>
               </form>
+            </div>
+
+            {/* Tarjeta de Autenticación Multifactor (MFA TOTP - Requisito 6.6) */}
+            <div style={{ backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: '12px', padding: '1.5rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                <h3 style={{ fontSize: '1.1rem', fontWeight: 800, color: '#191919', margin: 0 }}>
+                  Autenticación Multifactor (MFA)
+                </h3>
+                <span style={{ fontSize: '0.72rem', fontWeight: 800, padding: '3px 8px', borderRadius: '10px', backgroundColor: mfaEnabled ? '#DCFCE7' : '#F1F5F9', color: mfaEnabled ? '#166534' : '#475569' }}>
+                  {mfaEnabled ? 'ACTIVO (TOTP)' : 'INACTIVO'}
+                </span>
+              </div>
+              <p style={{ fontSize: '0.8rem', color: '#64748B', lineHeight: 1.45 }}>
+                Añade un segundo factor de autenticación (TOTP RFC 6238 compatible con Google Authenticator y Microsoft Authenticator) para proteger el acceso administrativo.
+              </p>
+
+              {!mfaSetupData && !mfaEnabled && (
+                <button
+                  type="button"
+                  onClick={handleInitMfaSetup}
+                  style={{
+                    backgroundColor: '#0F172A',
+                    color: '#FFFFFF',
+                    border: 'none',
+                    padding: '10px 16px',
+                    borderRadius: '8px',
+                    fontWeight: 700,
+                    fontSize: '0.84rem',
+                    cursor: 'pointer',
+                    width: '100%',
+                    marginTop: '0.75rem'
+                  }}
+                >
+                  🔐 Configurar MFA (Generar Secreto TOTP)
+                </button>
+              )}
+
+              {mfaSetupData && (
+                <div style={{ marginTop: '0.85rem', backgroundColor: '#FFFFFF', padding: '12px', borderRadius: '8px', border: '1px solid #CBD5E1' }}>
+                  <div style={{ fontSize: '0.76rem', color: '#334155', fontWeight: 700, marginBottom: '4px' }}>
+                    Secreto Base32 para tu App Autenticadora:
+                  </div>
+                  <code style={{ display: 'block', backgroundColor: '#F1F5F9', padding: '8px', borderRadius: '6px', fontSize: '0.82rem', fontWeight: 800, color: '#0F172A', wordBreak: 'break-all', marginBottom: '10px' }}>
+                    {mfaSetupData.secret}
+                  </code>
+                  <label style={{ display: 'block', fontSize: '0.76rem', fontWeight: 700, color: '#334155', marginBottom: '4px' }}>
+                    Ingresa el código de 6 dígitos generado para confirmar:
+                  </label>
+                  <div style={{ display: 'flex', gap: '8px' }}>
+                    <input
+                      type="text"
+                      maxLength={6}
+                      value={mfaVerifyCode}
+                      onChange={(e) => setMfaVerifyCode(e.target.value)}
+                      placeholder="000000"
+                      style={{ flex: 1, padding: '8px 10px', borderRadius: '6px', border: '1px solid #CBD5E1', fontSize: '0.9rem', fontWeight: 800, letterSpacing: '0.15em', textAlign: 'center' }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleVerifyMfa(true)}
+                      style={{ backgroundColor: '#16A34A', color: '#FFFFFF', border: 'none', padding: '8px 14px', borderRadius: '6px', fontWeight: 700, fontSize: '0.82rem', cursor: 'pointer' }}
+                    >
+                      Activar MFA
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {mfaEnabled && (
+                <button
+                  type="button"
+                  onClick={() => handleVerifyMfa(false)}
+                  style={{
+                    backgroundColor: '#FEF2F2',
+                    color: '#DC2626',
+                    border: '1px solid #FECACA',
+                    padding: '9px 14px',
+                    borderRadius: '8px',
+                    fontWeight: 700,
+                    fontSize: '0.82rem',
+                    cursor: 'pointer',
+                    width: '100%',
+                    marginTop: '0.75rem'
+                  }}
+                >
+                  Desactivar MFA
+                </button>
+              )}
+
+              {mfaMsg.text && (
+                <div style={{ marginTop: '10px', fontSize: '0.8rem', fontWeight: 600, color: mfaMsg.type === 'error' ? '#EF4444' : '#10B981' }}>
+                  {mfaMsg.text}
+                </div>
+              )}
             </div>
           </div>
         )}

@@ -6,12 +6,24 @@ import { Buffer } from 'node:buffer';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import apiRouter from './server/api.js';
-import { initDatabase } from './server/db.js';
+import { initDatabase, recordErrorInDb } from './server/db.js';
+import {
+  securityHeadersMiddleware,
+  geofenceMiddleware,
+  sanitizeBodyMiddleware,
+  validateUploadedImage,
+  GENERIC_ERROR_MESSAGE
+} from './server/security.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Plugin de desarrollo para recibir imágenes vía drag & drop y guardarlas en public/images/
+// Escapa caracteres especiales para evitar inyección de RegExp (Requisito 4)
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// Plugin de desarrollo para recibir imágenes vía drag & drop con validación de extensión, tamaño y magic bytes (Requisito 5)
 function imageUploadPlugin() {
   return {
     name: 'pvks-image-upload-endpoint',
@@ -25,11 +37,22 @@ function imageUploadPlugin() {
         }
 
         let rawBody = '';
+        let totalBytes = 0;
+        const MAX_RAW_BODY = 8 * 1024 * 1024; // 8 MB límite de payload Base64
+
         req.on('data', chunk => {
+          totalBytes += chunk.length;
+          if (totalBytes > MAX_RAW_BODY) {
+            res.statusCode = 413;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ error: 'La imagen excede el límite máximo de tamaño permitido.' }));
+            req.destroy();
+            return;
+          }
           rawBody += chunk;
         });
 
-        req.on('end', () => {
+        req.on('end', async () => {
           try {
             const { filename, folder = 'lullaby', base64Data, homeId } = JSON.parse(rawBody);
 
@@ -40,24 +63,33 @@ function imageUploadPlugin() {
               return;
             }
 
+            // Extraer buffer binario a partir de Base64
+            const base64Clean = String(base64Data).replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+            const buffer = Buffer.from(base64Clean, 'base64');
+
+            // Requisito 5: Validar extensión, tamaño y contenido binario (magic bytes)
+            const imgValidation = validateUploadedImage(filename, buffer);
+            if (!imgValidation.valid) {
+              res.statusCode = 400;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ error: imgValidation.error }));
+              return;
+            }
+
             // Sanitizar nombre de archivo y carpeta para evitar path traversal
             const cleanFolder = String(folder).replace(/[^a-zA-Z0-9_-]/g, '') || 'lullaby';
-            const originalExt = path.extname(filename) || '.jpg';
-            const baseName = path.basename(filename, originalExt)
+            const originalExt = path.extname(imgValidation.sanitizedName).toLowerCase() || '.jpg';
+            const baseName = path.basename(imgValidation.sanitizedName, originalExt)
               .toLowerCase()
               .replace(/[^a-zA-Z0-9_-]/g, '-');
-            
-            const cleanFilename = `${baseName}${originalExt.toLowerCase()}`;
+
+            const cleanFilename = `${baseName}${originalExt}`;
 
             // Carpeta destino en public/images/{folder}
             const publicDir = path.resolve(__dirname, 'public/images', cleanFolder);
             if (!fs.existsSync(publicDir)) {
               fs.mkdirSync(publicDir, { recursive: true });
             }
-
-            // Extraer buffer binario a partir de Base64
-            const base64Clean = base64Data.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
-            const buffer = Buffer.from(base64Clean, 'base64');
 
             const filePath = path.join(publicDir, cleanFilename);
             fs.writeFileSync(filePath, buffer);
@@ -70,21 +102,21 @@ function imageUploadPlugin() {
 
             const relativeUrl = `/images/${cleanFolder}/${cleanFilename}`;
 
-            // Si se especificó un homeId, sincronizar permanentemente en schema.js
-            if (homeId) {
+            // Si se especificó un homeId, sanitizarlo estrictamente antes de construir RegExp
+            if (homeId && /^[a-zA-Z0-9_-]+$/.test(String(homeId))) {
               try {
                 const schemaPath = path.resolve(__dirname, 'src/playbook/data/schema.js');
                 if (fs.existsSync(schemaPath)) {
                   let schemaContent = fs.readFileSync(schemaPath, 'utf8');
-                  const regex = new RegExp(`(id:\\s*['"]${homeId}['"][\\s\\S]*?imagenUrl:\\s*['"])([^'"]+)(['"])`);
+                  const safeHomeId = escapeRegExp(homeId);
+                  const regex = new RegExp(`(id:\\s*['"]${safeHomeId}['"][\\s\\S]*?imagenUrl:\\s*['"])([^'"]+)(['"])`);
                   if (regex.test(schemaContent)) {
                     schemaContent = schemaContent.replace(regex, `$1${relativeUrl}$3`);
                     fs.writeFileSync(schemaPath, schemaContent, 'utf8');
-                    console.log(`[Upload Plugin] schema.js actualizado en disco para ${homeId}: ${relativeUrl}`);
                   }
                 }
               } catch (schemaErr) {
-                console.error('[Upload Plugin] Error actualizando schema.js:', schemaErr);
+                await recordErrorInDb('UPLOAD_PLUGIN_SCHEMA', schemaErr.message);
               }
             }
 
@@ -99,10 +131,10 @@ function imageUploadPlugin() {
               savedAt: new Date().toISOString()
             }));
           } catch (err) {
-            console.error('[Upload Plugin] Error procesando imagen:', err);
+            await recordErrorInDb('UPLOAD_IMAGE_PLUGIN', err.message);
             res.statusCode = 500;
             res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: err.message || 'Error interno al guardar archivo' }));
+            res.end(JSON.stringify({ error: GENERIC_ERROR_MESSAGE }));
           }
         });
       });
@@ -119,9 +151,15 @@ function apiDevPlugin() {
       } catch (e) {
         console.warn('DB init warning in dev:', e.message);
       }
+      // Aplicar cabeceras de seguridad también en el servidor de desarrollo
+      server.middlewares.use(securityHeadersMiddleware);
+      server.middlewares.use(geofenceMiddleware);
+
       const apiApp = express();
-      apiApp.use(express.json({ limit: '50mb' }));
-      apiApp.use(express.urlencoded({ extended: true, limit: '50mb' }));
+      apiApp.disable('x-powered-by');
+      apiApp.use(express.json({ limit: '10mb' }));
+      apiApp.use(express.urlencoded({ extended: true, limit: '10mb' }));
+      apiApp.use(sanitizeBodyMiddleware);
       apiApp.use(apiRouter);
       server.middlewares.use('/api', apiApp);
     }

@@ -2,12 +2,38 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { SuiteDictionaryContext } from './useSuiteDictionary.js';
 import { UI_DICTIONARY_DEFAULTS } from '../data/uiDictionaryDefaults.js';
-import { fetchCloudDictionary, saveCloudDictionary, fetchCloudMasterPass, saveCloudMasterPass } from '../logic/sync/pvksSyncClient.js';
+import {
+  fetchCloudDictionary,
+  saveCloudDictionary,
+  loginAdminWithServer,
+  changeMasterPasswordOnServer,
+  clearAuthTokens,
+  getStoredAccessToken
+} from '../logic/sync/pvksSyncClient.js';
 
 const STORAGE_KEY = 'pvks_suite_ui_dictionary_v2';
 const AUTH_SESSION_KEY = 'pvks_is_meta_admin_session';
-const MASTER_PASS_KEY = 'pvks_meta_master_pass';
-const DEFAULT_PASS = 'pvks2026';
+
+// Validador de política de contraseñas seguras en cliente (Requisito 6.3: 14+ caracteres, mayús, minús, núm, especial)
+function validateClientPasswordPolicy(password) {
+  const pwd = String(password || '');
+  if (pwd.length < 14) {
+    return { valid: false, error: 'La contraseña debe tener como mínimo 14 caracteres.' };
+  }
+  if (!/[A-Z]/.test(pwd)) {
+    return { valid: false, error: 'Debe contener al menos una letra mayúscula.' };
+  }
+  if (!/[a-z]/.test(pwd)) {
+    return { valid: false, error: 'Debe contener al menos una letra minúscula.' };
+  }
+  if (!/[0-9]/.test(pwd)) {
+    return { valid: false, error: 'Debe contener al menos un número.' };
+  }
+  if (!/[!@#$%^&*()_+\-=[\]{};':"\\|,.<>/?~`]/.test(pwd)) {
+    return { valid: false, error: 'Debe contener al menos un carácter especial (ej. #, !, @, $).' };
+  }
+  return { valid: true };
+}
 
 export function SuiteDictionaryProvider({ children }) {
   // Cargar textos guardados o valores por defecto
@@ -26,8 +52,12 @@ export function SuiteDictionaryProvider({ children }) {
 
   const isInitialCloudSyncRef = useRef(false);
 
-  // Sincronizar desde la nube al cargar
+  // Limpiar cualquier contraseña en texto plano que pudiera haber quedado de versiones anteriores
   useEffect(() => {
+    try {
+      localStorage.removeItem('pvks_meta_master_pass');
+    } catch {}
+
     fetchCloudDictionary().then(cloudDict => {
       if (cloudDict && Object.keys(cloudDict).length > 0) {
         setDictionary(prev => {
@@ -42,35 +72,14 @@ export function SuiteDictionaryProvider({ children }) {
     }).catch(() => {
       isInitialCloudSyncRef.current = true;
     });
-
-    fetchCloudMasterPass().then(cloudPass => {
-      if (cloudPass) {
-        setMasterPass(cloudPass);
-        try {
-          localStorage.setItem(MASTER_PASS_KEY, cloudPass);
-        } catch {}
-      } else {
-        const localPass = localStorage.getItem(MASTER_PASS_KEY) || DEFAULT_PASS;
-        saveCloudMasterPass(localPass);
-      }
-    }).catch(e => console.error("Error al obtener master pass de la nube:", e));
   }, []);
 
-  // Estado de autenticación del Meta-Admin
+  // Estado de autenticación del Meta-Admin respaldado por JWT
   const [isMetaAdmin, setIsMetaAdmin] = useState(() => {
     try {
-      return sessionStorage.getItem(AUTH_SESSION_KEY) === 'true';
+      return sessionStorage.getItem(AUTH_SESSION_KEY) === 'true' && Boolean(getStoredAccessToken());
     } catch {
       return false;
-    }
-  });
-
-  // Contraseña maestra configurable
-  const [masterPass, setMasterPass] = useState(() => {
-    try {
-      return localStorage.getItem(MASTER_PASS_KEY) || DEFAULT_PASS;
-    } catch {
-      return DEFAULT_PASS;
     }
   });
 
@@ -79,7 +88,7 @@ export function SuiteDictionaryProvider({ children }) {
   const [isMetaCMSOpen, setIsMetaCMSOpen] = useState(false);
   const [quickEditKey, setQuickEditKey] = useState(null);
 
-  // Sincronizar diccionario a localStorage y a la nube
+  // Sincronizar diccionario a localStorage y a la nube (cuando hay sesión JWT Admin)
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(dictionary));
@@ -87,43 +96,72 @@ export function SuiteDictionaryProvider({ children }) {
       console.error('Error al persistir diccionario de copys:', e);
     }
 
-    // Si ya completó la carga inicial, enviar cambios a la nube con debounce
-    if (isInitialCloudSyncRef.current) {
+    if (isInitialCloudSyncRef.current && isMetaAdmin) {
       const timer = setTimeout(() => {
         saveCloudDictionary(dictionary);
       }, 1000);
       return () => clearTimeout(timer);
     }
-  }, [dictionary]);
+  }, [dictionary, isMetaAdmin]);
 
-  // Manejo de autenticación
-  const loginMetaAdmin = useCallback((passInput) => {
-    if (passInput === masterPass) {
+  // Autenticación contra el servidor con CAPTCHA, bloqueo por intentos fallidos, MFA y JWT
+  const loginMetaAdmin = useCallback(async ({ password, captchaToken, captchaAnswer, mfaCode }) => {
+    const res = await loginAdminWithServer({
+      password,
+      captchaToken,
+      captchaAnswer,
+      mfaCode
+    });
+
+    if (res && res.success) {
       setIsMetaAdmin(true);
-      sessionStorage.setItem(AUTH_SESSION_KEY, 'true');
+      try {
+        sessionStorage.setItem(AUTH_SESSION_KEY, 'true');
+      } catch {}
       setIsAuthModalOpen(false);
       return { success: true };
     }
-    return { success: false, error: 'Contraseña de Meta-Administrador incorrecta.' };
-  }, [masterPass]);
+
+    return {
+      success: false,
+      mfaRequired: Boolean(res?.mfaRequired),
+      locked: Boolean(res?.locked),
+      remainingAttempts: res?.remainingAttempts,
+      error: res?.error || 'Credenciales inválidas.'
+    };
+  }, []);
 
   const logoutMetaAdmin = useCallback(() => {
     setIsMetaAdmin(false);
-    sessionStorage.removeItem(AUTH_SESSION_KEY);
+    clearAuthTokens();
+    try {
+      sessionStorage.removeItem(AUTH_SESSION_KEY);
+    } catch {}
     setIsMetaCMSOpen(false);
     setQuickEditKey(null);
   }, []);
 
-  const updateMasterPass = useCallback((newPass) => {
-    if (!newPass || newPass.trim().length < 4) {
-      return { success: false, error: 'La nueva clave debe tener al menos 4 caracteres.' };
+  // Actualizar contraseña maestra exigiendo 14+ caracteres, mayúsculas, minúsculas, números, especiales y CAPTCHA
+  const updateMasterPass = useCallback(async (newPass, extraAuth = {}) => {
+    const check = validateClientPasswordPolicy(newPass);
+    if (!check.valid) {
+      return { success: false, error: check.error };
     }
-    setMasterPass(newPass);
-    try {
-      localStorage.setItem(MASTER_PASS_KEY, newPass);
-    } catch {}
-    saveCloudMasterPass(newPass);
-    return { success: true };
+
+    const res = await changeMasterPasswordOnServer({
+      currentPassword: extraAuth.currentPassword,
+      newPassword: newPass,
+      captchaToken: extraAuth.captchaToken,
+      captchaAnswer: extraAuth.captchaAnswer
+    });
+
+    if (res && res.success) {
+      return { success: true, message: res.message };
+    }
+    return {
+      success: false,
+      error: res?.error || 'No fue posible actualizar la contraseña en el servidor.'
+    };
   }, []);
 
   // Función de traducción/búsqueda de texto (t)
@@ -137,7 +175,6 @@ export function SuiteDictionaryProvider({ children }) {
     return fallback !== undefined ? fallback : key;
   }, [dictionary]);
 
-  // Actualizar un texto individual
   const updateText = useCallback((key, newText) => {
     setDictionary(prev => ({
       ...prev,
@@ -145,7 +182,6 @@ export function SuiteDictionaryProvider({ children }) {
     }));
   }, []);
 
-  // Restablecer un texto individual a su valor original de fábrica
   const resetText = useCallback((key) => {
     const defaultValue = UI_DICTIONARY_DEFAULTS[key] || '';
     setDictionary(prev => ({
@@ -154,7 +190,6 @@ export function SuiteDictionaryProvider({ children }) {
     }));
   }, []);
 
-  // Eliminar una clave personalizada del diccionario
   const deleteKey = useCallback((key) => {
     setDictionary(prev => {
       const copy = { ...prev };
@@ -163,7 +198,6 @@ export function SuiteDictionaryProvider({ children }) {
     });
   }, []);
 
-  // Restablecer una sección completa a fábrica
   const resetSection = useCallback((prefix) => {
     setDictionary(prev => {
       const updated = { ...prev };
@@ -176,7 +210,6 @@ export function SuiteDictionaryProvider({ children }) {
     });
   }, []);
 
-  // Restablecer todo el diccionario a valores de fábrica
   const resetAll = useCallback(() => {
     if (window.confirm('¿Seguro que deseas restablecer TODOS los textos estructurales de la Suite a sus valores de fábrica?')) {
       setDictionary({ ...UI_DICTIONARY_DEFAULTS });
@@ -184,7 +217,6 @@ export function SuiteDictionaryProvider({ children }) {
     }
   }, []);
 
-  // Exportar respaldo en archivo JSON descargable
   const exportDictionaryJSON = useCallback(() => {
     const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(dictionary, null, 2));
     const downloadAnchor = document.createElement('a');
@@ -195,7 +227,6 @@ export function SuiteDictionaryProvider({ children }) {
     downloadAnchor.remove();
   }, [dictionary]);
 
-  // Importar respaldo desde archivo JSON
   const importDictionaryJSON = useCallback((jsonContent) => {
     try {
       const parsed = typeof jsonContent === 'string' ? JSON.parse(jsonContent) : jsonContent;
@@ -205,8 +236,8 @@ export function SuiteDictionaryProvider({ children }) {
       setDictionary({ ...UI_DICTIONARY_DEFAULTS, ...parsed });
       alert('✅ Diccionario de textos de la Suite importado exitosamente.');
       return true;
-    } catch (err) {
-      alert('❌ Error al importar JSON de textos: ' + err.message);
+    } catch {
+      alert('❌ Ha ocurrido un error al importar el archivo JSON.');
       return false;
     }
   }, []);
@@ -214,7 +245,6 @@ export function SuiteDictionaryProvider({ children }) {
   const value = {
     dictionary,
     isMetaAdmin,
-    masterPass,
     isAuthModalOpen,
     isMetaCMSOpen,
     quickEditKey,

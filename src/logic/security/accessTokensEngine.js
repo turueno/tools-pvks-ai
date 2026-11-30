@@ -30,7 +30,7 @@ export async function syncAuditLogsFromCloud() {
   try {
     const cloudLogs = await fetchCloudAuditLogs();
     if (cloudLogs && Array.isArray(cloudLogs) && cloudLogs.length > 0) {
-      saveAuditLog(cloudLogs);
+      localStorage.setItem(AUDIT_LOG_STORAGE_KEY, JSON.stringify(cloudLogs.slice(0, 200)));
       return cloudLogs;
     }
   } catch (err) {
@@ -118,7 +118,13 @@ export function issueClientToken({
   const existingTokens = getIssuedTokens();
   const updatedTokens = [newTokenRecord, ...existingTokens];
   saveIssuedTokens(updatedTokens);
-  saveCloudToken(newTokenRecord);
+  saveCloudToken(newTokenRecord).then(res => {
+    if (res && res.jwtToken) {
+      newTokenRecord.encodedToken = res.jwtToken;
+      newTokenRecord.jwtToken = res.jwtToken;
+      saveIssuedTokens([newTokenRecord, ...existingTokens]);
+    }
+  }).catch(() => {});
 
   // Registrar en el log de auditoría
   recordAuditEvent({
@@ -139,8 +145,17 @@ export function validateClientToken(encodedTokenString) {
   if (!encodedTokenString) return { valid: false, error: 'NO_TOKEN' };
 
   try {
-    const jsonStr = decodeURIComponent(escape(atob(encodedTokenString)));
-    const payload = JSON.parse(jsonStr);
+    let payload = null;
+    const parts = String(encodedTokenString).split('.');
+    if (parts.length === 3) {
+      // Decodificar segmento payload de un JWT (Base64URL)
+      let base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+      while (base64.length % 4 !== 0) base64 += '=';
+      payload = JSON.parse(decodeURIComponent(escape(atob(base64))));
+    } else {
+      const jsonStr = decodeURIComponent(escape(atob(encodedTokenString)));
+      payload = JSON.parse(jsonStr);
+    }
 
     if (!payload.tid || !payload.pid) {
       return { valid: false, error: 'TOKEN_MALFORMADO' };
@@ -159,9 +174,11 @@ export function validateClientToken(encodedTokenString) {
       };
     }
 
-    // Comprobar expiración temporal
+    // Comprobar expiración temporal (ISO string o epoch seconds de JWT)
     if (payload.exp) {
-      const expDate = new Date(payload.exp);
+      const expDate = typeof payload.exp === 'number'
+        ? new Date(payload.exp * 1000)
+        : new Date(payload.exp);
       if (new Date() > expDate) {
         if (tokenRecord && tokenRecord.estado !== 'EXPIRADO') {
           tokenRecord.estado = 'EXPIRADO';

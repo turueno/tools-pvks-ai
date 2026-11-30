@@ -1,10 +1,19 @@
 // server/db.js
 // Gestor de persistencia híbrido: PostgreSQL (Railway DATABASE_URL) con fallback a Almacén JSON
+// Implementa Cifrado en Reposo AES-256-GCM (Req 2.2), Hashing de Contraseñas PBKDF2 (Req 2.3),
+// Bitácora de Accesos con IP (Req 3.2) y Bitácora de Errores Técnicos (Req 3.1).
 
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import pg from 'pg';
+import {
+  encryptAES256,
+  decryptAES256,
+  hashPassword,
+  verifyPassword,
+  DEFAULT_COMPLIANT_ADMIN_PASS
+} from './security.js';
 
 const { Pool } = pg;
 const __filename = fileURLToPath(import.meta.url);
@@ -16,15 +25,14 @@ const LOCAL_STORE_FILE = path.join(DATA_DIR, 'cloud_store.json');
 // Variables de estado
 let pgPool = null;
 let isPostgresActive = false;
-let dbInitError = null;
 let detectedUrlName = null;
-let maskedConnectionSummary = null;
 let fileCache = {
   settings: {},
   dictionary: {},
   playbooks: {},
   tokens: [],
-  audit: []
+  audit: [],
+  errors: []
 };
 
 // Cargar o inicializar archivo local de respaldo
@@ -35,10 +43,29 @@ function initFileStore() {
     }
     if (fs.existsSync(LOCAL_STORE_FILE)) {
       const raw = fs.readFileSync(LOCAL_STORE_FILE, 'utf-8');
-      fileCache = JSON.parse(raw);
+      const parsed = JSON.parse(raw);
+      fileCache = {
+        settings: parsed.settings || {},
+        dictionary: parsed.dictionary || {},
+        playbooks: parsed.playbooks || {},
+        tokens: parsed.tokens || [],
+        audit: parsed.audit || [],
+        errors: parsed.errors || []
+      };
     } else {
       saveFileStore();
     }
+
+    // Asegurar que la contraseña maestra en reposo esté siempre hasheada con PBKDF2
+    const currentPass = fileCache.settings?.master_pass;
+    if (!currentPass || currentPass === 'pvks2026') {
+      fileCache.settings.master_pass = hashPassword(DEFAULT_COMPLIANT_ADMIN_PASS);
+      saveFileStore();
+    } else if (!String(currentPass).startsWith('PBKDF2$')) {
+      fileCache.settings.master_pass = hashPassword(currentPass);
+      saveFileStore();
+    }
+
     console.log('[DB] Almacén de respaldo local inicializado en:', LOCAL_STORE_FILE);
   } catch (err) {
     console.warn('[DB] Advertencia al inicializar almacén local:', err.message);
@@ -74,21 +101,20 @@ export async function initDatabase() {
   else if (process.env.PGHOST && process.env.PGHOST.trim()) detectedUrlName = 'PGHOST';
 
   if (!connectionString) {
-    console.log('[DB] Operando en modo Disco Persistente / Almacén Cloud (/app/data).');
+    console.log('[DB] Operando en modo Disco Persistente / Almacén Cloud Cifrado (/app/data).');
     return { type: 'file', active: true };
-  }
-
-  if (connectionString.startsWith('postgres://') || connectionString.startsWith('postgresql://')) {
-    maskedConnectionSummary = connectionString.replace(/:[^:@]+@/, ':****@');
-  } else {
-    maskedConnectionSummary = `NON_URL_FORMAT: "${connectionString.substring(0, 60)}"`;
   }
 
   try {
     console.log(`[DB] Conectando a PostgreSQL de Railway usando ${detectedUrlName}...`);
     pgPool = new Pool({
       connectionString,
-      ssl: connectionString.includes('localhost') || connectionString.includes('.railway.internal') ? false : { rejectUnauthorized: false },
+      ssl: connectionString.includes('localhost') || connectionString.includes('.railway.internal')
+        ? false
+        : {
+            rejectUnauthorized: process.env.PG_SSL_REJECT_UNAUTHORIZED === 'true',
+            minVersion: 'TLSv1.3'
+          },
       max: 10,
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 5000
@@ -130,16 +156,22 @@ export async function initDatabase() {
         detalles_json JSONB NOT NULL,
         created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
       );
+
+      CREATE TABLE IF NOT EXISTS pvks_error_logs (
+        id SERIAL PRIMARY KEY,
+        modulo VARCHAR(150) NOT NULL,
+        descripcion_tecnica TEXT NOT NULL,
+        detalles_json JSONB,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+      );
     `);
 
     client.release();
     isPostgresActive = true;
-    dbInitError = null;
     console.log('[DB] Esquema relacional de tablas verificado.');
     return { type: 'postgres', active: true };
   } catch (err) {
     console.error('[DB] Fallo al conectar con PostgreSQL:', err.message);
-    dbInitError = err.message;
     isPostgresActive = false;
     return { type: 'file_fallback', active: true, error: err.message };
   }
@@ -156,7 +188,7 @@ export async function getDictionaryFromDb() {
       }
       return dict;
     } catch (e) {
-      console.error('[DB] Error leyendo diccionario de Postgres:', e.message);
+      await recordErrorInDb('DB_DICTIONARY_READ', e.message);
     }
   }
   return fileCache.dictionary || {};
@@ -185,18 +217,18 @@ export async function saveDictionaryToDb(dictObj) {
         return true;
       } catch (e) {
         await client.query('ROLLBACK');
-        console.error('[DB] Error guardando diccionario en Postgres:', e.message);
+        await recordErrorInDb('DB_DICTIONARY_WRITE', e.message);
       } finally {
         client.release();
       }
     } catch (err) {
-      console.error('[DB] Error de cliente Postgres:', err.message);
+      await recordErrorInDb('DB_CLIENT_CONNECT', err.message);
     }
   }
   return true;
 }
 
-// Operaciones para Playbook Datasets
+// Operaciones para Playbook Datasets con Cifrado en Reposo AES-256-GCM (Requisito 2.2)
 export async function getPlaybookDataFromDb(projectId) {
   if (!projectId) return null;
 
@@ -204,10 +236,14 @@ export async function getPlaybookDataFromDb(projectId) {
     try {
       const res = await pgPool.query('SELECT data_json FROM pvks_playbooks WHERE project_id = $1', [projectId]);
       if (res.rows.length > 0) {
-        return res.rows[0].data_json;
+        const rawData = res.rows[0].data_json;
+        if (rawData && rawData.__encrypted_aes256) {
+          return decryptAES256(rawData.cipherText, true);
+        }
+        return rawData;
       }
     } catch (e) {
-      console.error(`[DB] Error leyendo playbook ${projectId} de Postgres:`, e.message);
+      await recordErrorInDb('DB_PLAYBOOK_READ', `Playbook ${projectId}: ${e.message}`);
     }
   }
   try {
@@ -215,15 +251,33 @@ export async function getPlaybookDataFromDb(projectId) {
       const raw = fs.readFileSync(LOCAL_STORE_FILE, 'utf-8');
       fileCache = JSON.parse(raw);
     }
-  } catch (e) {}
-  return fileCache.playbooks?.[projectId] || null;
+  } catch {}
+
+  const stored = fileCache.playbooks?.[projectId] || null;
+  if (!stored) return null;
+  if (typeof stored === 'string' && stored.startsWith('ENC:AES256GCM:')) {
+    return decryptAES256(stored, true);
+  }
+  if (stored && stored.__encrypted_aes256) {
+    return decryptAES256(stored.cipherText, true);
+  }
+  return stored;
 }
 
 export async function savePlaybookDataToDb(projectId, dataObj) {
   if (!projectId || !dataObj) return false;
 
+  // Cifrar con AES-256-GCM antes de almacenar en reposo (Requisito 2.2)
+  const cipherText = encryptAES256(dataObj);
+  const encryptedEnvelope = {
+    __encrypted_aes256: true,
+    algorithm: 'AES-256-GCM',
+    cipherText,
+    updatedAt: new Date().toISOString()
+  };
+
   if (!fileCache.playbooks) fileCache.playbooks = {};
-  fileCache.playbooks[projectId] = dataObj;
+  fileCache.playbooks[projectId] = encryptedEnvelope;
   saveFileStore();
 
   if (isPostgresActive && pgPool) {
@@ -233,39 +287,56 @@ export async function savePlaybookDataToDb(projectId, dataObj) {
         VALUES ($1, $2, NOW())
         ON CONFLICT (project_id) DO UPDATE
         SET data_json = EXCLUDED.data_json, updated_at = NOW()
-      `, [projectId, dataObj]);
+      `, [projectId, encryptedEnvelope]);
       return true;
     } catch (e) {
-      console.error(`[DB] Error guardando playbook ${projectId} en Postgres:`, e.message);
+      await recordErrorInDb('DB_PLAYBOOK_WRITE', `Playbook ${projectId}: ${e.message}`);
     }
   }
   return true;
 }
 
-// Operaciones para Tokens Blindados (Clientes)
+// Operaciones para Tokens Blindados (Clientes) con Cifrado en Reposo AES-256-GCM
 export async function getTokensFromDb() {
   if (isPostgresActive && pgPool) {
     try {
       const res = await pgPool.query('SELECT payload_json, estado FROM pvks_tokens ORDER BY updated_at DESC');
-      return res.rows.map(r => ({
-        ...r.payload_json,
-        estado: r.estado
-      }));
+      return res.rows.map(r => {
+        const raw = r.payload_json;
+        const unpacked = (raw && raw.__encrypted_aes256) ? (decryptAES256(raw.cipherText, true) || {}) : raw;
+        return {
+          ...unpacked,
+          estado: r.estado
+        };
+      });
     } catch (e) {
-      console.error('[DB] Error leyendo tokens de Postgres:', e.message);
+      await recordErrorInDb('DB_TOKENS_READ', e.message);
     }
   }
-  return fileCache.tokens || [];
+  return (fileCache.tokens || []).map(t => {
+    if (t && t.__encrypted_aes256) {
+      const unpacked = decryptAES256(t.cipherText, true) || {};
+      return { ...unpacked, estado: t.estado || unpacked.estado || 'ACTIVO' };
+    }
+    return t;
+  });
 }
 
 export async function saveTokenToDb(tokenObj) {
   if (!tokenObj || !tokenObj.tokenId) return false;
 
+  const encryptedEnvelope = {
+    tokenId: tokenObj.tokenId,
+    estado: tokenObj.estado || 'ACTIVO',
+    __encrypted_aes256: true,
+    cipherText: encryptAES256(tokenObj)
+  };
+
   const existingIdx = (fileCache.tokens || []).findIndex(t => t.tokenId === tokenObj.tokenId);
   if (existingIdx >= 0) {
-    fileCache.tokens[existingIdx] = tokenObj;
+    fileCache.tokens[existingIdx] = encryptedEnvelope;
   } else {
-    fileCache.tokens = [tokenObj, ...(fileCache.tokens || [])];
+    fileCache.tokens = [encryptedEnvelope, ...(fileCache.tokens || [])];
   }
   saveFileStore();
 
@@ -276,10 +347,10 @@ export async function saveTokenToDb(tokenObj) {
         VALUES ($1, $2, $3, NOW())
         ON CONFLICT (token_id) DO UPDATE
         SET payload_json = EXCLUDED.payload_json, estado = EXCLUDED.estado, updated_at = NOW()
-      `, [tokenObj.tokenId, tokenObj, tokenObj.estado || 'ACTIVO']);
+      `, [tokenObj.tokenId, encryptedEnvelope, tokenObj.estado || 'ACTIVO']);
       return true;
     } catch (e) {
-      console.error('[DB] Error guardando token en Postgres:', e.message);
+      await recordErrorInDb('DB_TOKEN_WRITE', e.message);
     }
   }
   return true;
@@ -288,7 +359,13 @@ export async function saveTokenToDb(tokenObj) {
 export async function revokeTokenInDb(tokenId) {
   if (!tokenId) return false;
 
-  if (fileCache.tokens) {
+  const tokens = await getTokensFromDb();
+  const target = tokens.find(t => t.tokenId === tokenId);
+  if (target) {
+    target.estado = 'REVOCADO';
+    target.fechaRevocacion = new Date().toISOString();
+    await saveTokenToDb(target);
+  } else if (fileCache.tokens) {
     fileCache.tokens = fileCache.tokens.map(t => t.tokenId === tokenId ? { ...t, estado: 'REVOCADO' } : t);
     saveFileStore();
   }
@@ -298,30 +375,29 @@ export async function revokeTokenInDb(tokenId) {
       await pgPool.query(`
         UPDATE pvks_tokens
         SET estado = 'REVOCADO',
-            payload_json = jsonb_set(payload_json, '{estado}', '"REVOCADO"'),
             updated_at = NOW()
         WHERE token_id = $1
       `, [tokenId]);
       return true;
     } catch (e) {
-      console.error('[DB] Error revocando token en Postgres:', e.message);
+      await recordErrorInDb('DB_TOKEN_REVOKE', e.message);
     }
   }
   return true;
 }
 
-// Operaciones para Bitácora de Auditoría
+// Operaciones para Bitácora de Auditoría de Accesos (Requisito 3.2: usuario, IP, fecha, hora, acción)
 export async function getAuditLogsFromDb() {
   if (isPostgresActive && pgPool) {
     try {
-      const res = await pgPool.query('SELECT tipo, detalles_json, created_at FROM pvks_audit ORDER BY created_at DESC LIMIT 200');
+      const res = await pgPool.query('SELECT tipo, detalles_json, created_at FROM pvks_audit ORDER BY created_at DESC LIMIT 300');
       return res.rows.map(r => ({
         tipo: r.tipo,
         ...r.detalles_json,
         fecha: r.created_at
       }));
     } catch (e) {
-      console.error('[DB] Error leyendo auditoría de Postgres:', e.message);
+      await recordErrorInDb('DB_AUDIT_READ', e.message);
     }
   }
   return fileCache.audit || [];
@@ -330,12 +406,21 @@ export async function getAuditLogsFromDb() {
 export async function recordAuditInDb(auditObj) {
   if (!auditObj) return false;
 
-  const eventWithDate = {
+  const nowIso = auditObj.fecha || auditObj.timestamp || new Date().toISOString();
+  const [fechaParte, horaParteRaw] = nowIso.split('T');
+  const horaParte = (horaParteRaw || '').replace('Z', '');
+
+  const normalizedEvent = {
     ...auditObj,
-    fecha: auditObj.fecha || new Date().toISOString()
+    usuario: auditObj.usuario || auditObj.cliente || 'anonimo',
+    ip: auditObj.ip || '127.0.0.1',
+    fecha: nowIso,
+    fechaDia: fechaParte,
+    hora: horaParte,
+    accion: auditObj.accion || auditObj.detalles || auditObj.tipo || 'ACCESO'
   };
 
-  fileCache.audit = [eventWithDate, ...(fileCache.audit || []).slice(0, 199)];
+  fileCache.audit = [normalizedEvent, ...(fileCache.audit || []).slice(0, 299)];
   saveFileStore();
 
   if (isPostgresActive && pgPool) {
@@ -343,7 +428,7 @@ export async function recordAuditInDb(auditObj) {
       await pgPool.query(`
         INSERT INTO pvks_audit (tipo, detalles_json, created_at)
         VALUES ($1, $2, NOW())
-      `, [auditObj.tipo || 'INFO', auditObj]);
+      `, [normalizedEvent.tipo || 'ACCESO', normalizedEvent]);
       return true;
     } catch (e) {
       console.error('[DB] Error guardando auditoría en Postgres:', e.message);
@@ -352,41 +437,110 @@ export async function recordAuditInDb(auditObj) {
   return true;
 }
 
+// Operaciones para Monitoreo y Registro de Errores Técnicos (Requisito 3.1: fecha, hora, módulo afectado y descripción técnica)
+export async function recordErrorInDb(modulo, descripcionTecnica, extraDetails = {}) {
+  try {
+    const nowIso = new Date().toISOString();
+    const [fecha, horaRaw] = nowIso.split('T');
+    const errorEntry = {
+      id: `err_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: nowIso,
+      fecha,
+      hora: (horaRaw || '').replace('Z', ''),
+      modulo: modulo || 'CORE_SERVER',
+      descripcionTecnica: String(descripcionTecnica || 'Error no especificado'),
+      detalles: extraDetails
+    };
+
+    fileCache.errors = [errorEntry, ...(fileCache.errors || []).slice(0, 299)];
+    saveFileStore();
+
+    if (isPostgresActive && pgPool) {
+      await pgPool.query(
+        `INSERT INTO pvks_error_logs (modulo, descripcion_tecnica, detalles_json, created_at)
+         VALUES ($1, $2, $3, NOW())`,
+        [errorEntry.modulo, errorEntry.descripcionTecnica, errorEntry]
+      );
+    }
+    return true;
+  } catch (err) {
+    console.error('[ErrorLogger] Fallo al registrar error en almacenamiento:', err.message);
+    return false;
+  }
+}
+
+export async function getErrorLogsFromDb() {
+  if (isPostgresActive && pgPool) {
+    try {
+      const res = await pgPool.query('SELECT modulo, descripcion_tecnica, detalles_json, created_at FROM pvks_error_logs ORDER BY created_at DESC LIMIT 200');
+      return res.rows.map(r => ({
+        modulo: r.modulo,
+        descripcionTecnica: r.descripcion_tecnica,
+        ...(r.detalles_json || {}),
+        timestamp: r.created_at
+      }));
+    } catch {}
+  }
+  return fileCache.errors || [];
+}
+
 export function isDbConnected() {
   return isPostgresActive;
 }
 
 export function getDbStatus() {
   return {
-    storageMode: isPostgresActive ? 'PostgreSQL' : 'Persistent Volume / Cloud Store',
-    mountPath: '/app/data',
+    storageMode: isPostgresActive ? 'PostgreSQL' : 'Persistent Volume / Encrypted Cloud Store',
     postgresActive: isPostgresActive,
-    detectedEnvVar: detectedUrlName,
-    connectionSummary: maskedConnectionSummary,
-    initError: dbInitError
+    encryptionAtRest: 'AES-256-GCM',
+    passwordHashing: 'PBKDF2-SHA512'
   };
 }
 
-// Operaciones para Configuraciones Generales (Meta-Admin Master Pass)
-export async function getMasterPassFromDb() {
+// ============================================================================
+// GESTIÓN SEGURA DE CREDENCIALES (PBKDF2) Y MFA (TOTP) EN REPOSO
+// ============================================================================
+export async function getMasterPassHashFromDb() {
   if (isPostgresActive && pgPool) {
     try {
       const res = await pgPool.query("SELECT value FROM pvks_settings WHERE key = 'master_pass'");
       if (res.rows.length > 0) {
-        return res.rows[0].value;
+        const val = res.rows[0].value;
+        // Si en Postgres existía una contraseña legada en texto plano, migrarla a PBKDF2 automáticamente
+        if (!String(val).startsWith('PBKDF2$')) {
+          const upgraded = hashPassword(val === 'pvks2026' ? DEFAULT_COMPLIANT_ADMIN_PASS : val);
+          await saveMasterPassToDb(upgraded);
+          return upgraded;
+        }
+        return val;
       }
     } catch (e) {
-      console.error('[DB] Error leyendo master_pass de Postgres:', e.message);
+      await recordErrorInDb('DB_MASTER_PASS_READ', e.message);
     }
   }
-  return fileCache.settings?.master_pass || null;
+  const localVal = fileCache.settings?.master_pass;
+  if (!localVal || !String(localVal).startsWith('PBKDF2$')) {
+    const hashed = hashPassword(DEFAULT_COMPLIANT_ADMIN_PASS);
+    fileCache.settings.master_pass = hashed;
+    saveFileStore();
+    return hashed;
+  }
+  return localVal;
 }
 
-export async function saveMasterPassToDb(password) {
-  if (!password) return false;
+export async function verifyMasterPassInDb(candidatePassword) {
+  const storedHash = await getMasterPassHashFromDb();
+  return verifyPassword(candidatePassword, storedHash);
+}
+
+export async function saveMasterPassToDb(passwordOrHash) {
+  if (!passwordOrHash) return false;
+  const hashed = String(passwordOrHash).startsWith('PBKDF2$')
+    ? passwordOrHash
+    : hashPassword(passwordOrHash);
 
   if (!fileCache.settings) fileCache.settings = {};
-  fileCache.settings.master_pass = password;
+  fileCache.settings.master_pass = hashed;
   saveFileStore();
 
   if (isPostgresActive && pgPool) {
@@ -396,10 +550,54 @@ export async function saveMasterPassToDb(password) {
         VALUES ('master_pass', $1, NOW())
         ON CONFLICT (key) DO UPDATE
         SET value = EXCLUDED.value, updated_at = NOW()
-      `, [password]);
+      `, [hashed]);
       return true;
     } catch (e) {
-      console.error('[DB] Error guardando master_pass en Postgres:', e.message);
+      await recordErrorInDb('DB_MASTER_PASS_WRITE', e.message);
+    }
+  }
+  return true;
+}
+
+// Configuración MFA (TOTP Secret cifrado en reposo con AES-256)
+export async function getMfaConfigFromDb() {
+  let raw = fileCache.settings?.mfa_config || null;
+  if (isPostgresActive && pgPool) {
+    try {
+      const res = await pgPool.query("SELECT value FROM pvks_settings WHERE key = 'mfa_config'");
+      if (res.rows.length > 0) {
+        raw = res.rows[0].value;
+      }
+    } catch (e) {
+      await recordErrorInDb('DB_MFA_READ', e.message);
+    }
+  }
+  if (!raw) return { enabled: false, secret: null };
+  const decrypted = decryptAES256(raw, true);
+  if (!decrypted || typeof decrypted !== 'object') return { enabled: false, secret: null };
+  return {
+    enabled: Boolean(decrypted.enabled),
+    secret: decrypted.secret || null
+  };
+}
+
+export async function saveMfaConfigToDb({ enabled, secret }) {
+  const encrypted = encryptAES256({ enabled: Boolean(enabled), secret });
+  if (!fileCache.settings) fileCache.settings = {};
+  fileCache.settings.mfa_config = encrypted;
+  saveFileStore();
+
+  if (isPostgresActive && pgPool) {
+    try {
+      await pgPool.query(`
+        INSERT INTO pvks_settings (key, value, updated_at)
+        VALUES ('mfa_config', $1, NOW())
+        ON CONFLICT (key) DO UPDATE
+        SET value = EXCLUDED.value, updated_at = NOW()
+      `, [encrypted]);
+      return true;
+    } catch (e) {
+      await recordErrorInDb('DB_MFA_WRITE', e.message);
     }
   }
   return true;

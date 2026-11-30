@@ -1,22 +1,78 @@
 // src/components/admin/MetaAdminAuthModal.jsx
-import React, { useState } from 'react';
+// Modal de Autenticación Segura con CAPTCHA (Req 6.5), Bloqueo por intentos fallidos (Req 6.4),
+// Autenticación Multifactor MFA TOTP (Req 6.6) y JWT Bearer (Req 6.2 & 8).
+
+import React, { useState, useEffect, useCallback } from 'react';
 import { useSuiteDictionary } from '../../context/useSuiteDictionary.js';
+import { fetchCaptchaChallenge } from '../../logic/sync/pvksSyncClient.js';
 
 export default function MetaAdminAuthModal() {
   const { isAuthModalOpen, closeAuthModal, loginMetaAdmin } = useSuiteDictionary();
   const [password, setPassword] = useState('');
+  const [captchaChallenge, setCaptchaChallenge] = useState(null);
+  const [captchaAnswer, setCaptchaAnswer] = useState('');
+  const [mfaRequired, setMfaRequired] = useState(false);
+  const [mfaCode, setMfaCode] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState('');
+
+  const loadNewCaptcha = useCallback(async () => {
+    const ch = await fetchCaptchaChallenge();
+    if (ch && ch.success) {
+      setCaptchaChallenge(ch);
+      setCaptchaAnswer('');
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isAuthModalOpen) {
+      setError('');
+      setPassword('');
+      setMfaCode('');
+      setMfaRequired(false);
+      loadNewCaptcha();
+    }
+  }, [isAuthModalOpen, loadNewCaptcha]);
 
   if (!isAuthModalOpen) return null;
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
-    const res = loginMetaAdmin(password);
-    if (!res.success) {
-      setError(res.error || 'Clave incorrecta');
-    } else {
-      setPassword('');
+
+    if (!password.trim()) {
+      setError('Debe ingresar la contraseña maestra.');
+      return;
+    }
+
+    if (!captchaChallenge?.captchaToken || !captchaAnswer.trim()) {
+      setError('Por favor resuelva la verificación CAPTCHA contra accesos automatizados.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const res = await loginMetaAdmin({
+        password,
+        captchaToken: captchaChallenge.captchaToken,
+        captchaAnswer: captchaAnswer.trim(),
+        mfaCode: mfaRequired ? mfaCode.trim() : undefined
+      });
+
+      if (res.success) {
+        setPassword('');
+        setCaptchaAnswer('');
+        setMfaCode('');
+      } else if (res.mfaRequired) {
+        setMfaRequired(true);
+        setError(res.error || 'Ingrese su código MFA de 6 dígitos.');
+        await loadNewCaptcha();
+      } else {
+        setError(res.error || 'Credenciales inválidas.');
+        await loadNewCaptcha();
+      }
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -41,7 +97,7 @@ export default function MetaAdminAuthModal() {
           backgroundColor: '#FFFFFF',
           borderRadius: '16px',
           boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.25)',
-          maxWidth: '440px',
+          maxWidth: '460px',
           width: '100%',
           padding: '2rem',
           border: '1px solid #E2E8F0',
@@ -65,7 +121,7 @@ export default function MetaAdminAuthModal() {
           ✕
         </button>
 
-        <div style={{ textAlign: 'center', marginBottom: '1.5rem' }}>
+        <div style={{ textAlign: 'center', marginBottom: '1.25rem' }}>
           <div
             style={{
               width: '54px',
@@ -83,27 +139,28 @@ export default function MetaAdminAuthModal() {
             🛡️
           </div>
           <span style={{ fontSize: '0.75rem', fontWeight: 800, color: '#C25E00', letterSpacing: '0.06em', textTransform: 'uppercase' }}>
-            Acceso Protegido
+            Acceso Protegido · OAuth 2.0 / JWT
           </span>
-          <h2 style={{ fontSize: '1.4rem', fontWeight: 800, color: '#191919', margin: '4px 0 6px 0' }}>
-            Rol de Meta-Administrador
+          <h2 style={{ fontSize: '1.35rem', fontWeight: 800, color: '#191919', margin: '4px 0 6px 0' }}>
+            Autenticación Meta-Administrador
           </h2>
-          <p style={{ fontSize: '0.85rem', color: '#64748B', margin: 0, lineHeight: 1.45 }}>
-            Este rol permite modificar textos estructurales de la Suite (títulos, botones, descripciones y microcopys). Introduce la clave de seguridad maestra.
+          <p style={{ fontSize: '0.82rem', color: '#64748B', margin: 0, lineHeight: 1.45 }}>
+            Sesión protegida con PBKDF2-SHA512, bloqueo automático ante intentos fallidos, CAPTCHA y MFA.
           </p>
         </div>
 
         <form onSubmit={handleSubmit}>
-          <div style={{ marginBottom: '1.25rem' }}>
+          <div style={{ marginBottom: '1rem' }}>
             <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 700, color: '#334155', marginBottom: '6px' }}>
-              Contraseña Maestra:
+              Contraseña Maestra (Mín. 14 caracteres):
             </label>
             <input
               type="password"
               autoFocus
+              autoComplete="current-password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="Ingresa la contraseña..."
+              placeholder="Ingresa la contraseña maestra..."
               style={{
                 width: '100%',
                 padding: '10px 14px',
@@ -114,16 +171,93 @@ export default function MetaAdminAuthModal() {
                 boxSizing: 'border-box'
               }}
             />
-            {error ? (
-              <div style={{ color: '#EF4444', fontSize: '0.8rem', marginTop: '6px', fontWeight: 600 }}>
-                ⚠️ {error}
-              </div>
-            ) : (
-              <div style={{ color: '#94A3B8', fontSize: '0.74rem', marginTop: '6px' }}>
-                🔒 Si no la has cambiado, la clave inicial es: <code style={{ backgroundColor: '#F1F5F9', padding: '1px 5px', borderRadius: '4px', color: '#0F172A', fontWeight: 700 }}>pvks2026</code>
-              </div>
-            )}
           </div>
+
+          {/* Reto CAPTCHA contra accesos automatizados (Requisito 6.5) */}
+          <div style={{ marginBottom: '1rem', backgroundColor: '#F8FAFC', padding: '12px', borderRadius: '10px', border: '1px solid #E2E8F0' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+              <label style={{ fontSize: '0.76rem', fontWeight: 800, color: '#334155' }}>
+                Verificación CAPTCHA Anti-Bot:
+              </label>
+              <button
+                type="button"
+                onClick={loadNewCaptcha}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  color: '#0284C7',
+                  fontSize: '0.74rem',
+                  fontWeight: 700,
+                  cursor: 'pointer'
+                }}
+              >
+                🔄 Nuevo reto
+              </button>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+              {captchaChallenge?.imageDataUrl ? (
+                <img
+                  src={captchaChallenge.imageDataUrl}
+                  alt="Reto CAPTCHA"
+                  style={{ height: '42px', borderRadius: '6px', border: '1px solid #334155' }}
+                />
+              ) : (
+                <div style={{ padding: '8px 12px', backgroundColor: '#0F172A', color: '#FFFFFF', borderRadius: '6px', fontFamily: 'monospace', fontWeight: 700 }}>
+                  {captchaChallenge?.question || 'Cargando...'}
+                </div>
+              )}
+              <input
+                type="text"
+                inputMode="numeric"
+                value={captchaAnswer}
+                onChange={(e) => setCaptchaAnswer(e.target.value)}
+                placeholder="Resultado"
+                style={{
+                  flex: 1,
+                  padding: '9px 12px',
+                  borderRadius: '8px',
+                  border: '1px solid #CBD5E1',
+                  fontSize: '0.9rem',
+                  fontWeight: 700
+                }}
+              />
+            </div>
+          </div>
+
+          {/* Campo MFA TOTP cuando está habilitado (Requisito 6.6) */}
+          {mfaRequired && (
+            <div style={{ marginBottom: '1rem', backgroundColor: '#FFF7ED', padding: '12px', borderRadius: '10px', border: '1px solid #FED7AA' }}>
+              <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 800, color: '#9A3412', marginBottom: '6px' }}>
+                🔐 Código de Autenticación Multifactor (MFA TOTP - 6 dígitos):
+              </label>
+              <input
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                value={mfaCode}
+                onChange={(e) => setMfaCode(e.target.value)}
+                placeholder="000000"
+                style={{
+                  width: '100%',
+                  padding: '9px 12px',
+                  borderRadius: '8px',
+                  border: '1.5px solid #F97316',
+                  fontSize: '1rem',
+                  letterSpacing: '0.2em',
+                  fontWeight: 800,
+                  textAlign: 'center',
+                  boxSizing: 'border-box'
+                }}
+              />
+            </div>
+          )}
+
+          {error && (
+            <div style={{ color: '#DC2626', backgroundColor: '#FEF2F2', border: '1px solid #FECACA', padding: '8px 12px', borderRadius: '8px', fontSize: '0.8rem', marginBottom: '1rem', fontWeight: 600 }}>
+              ⚠️ {error}
+            </div>
+          )}
 
           <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end' }}>
             <button
@@ -144,6 +278,7 @@ export default function MetaAdminAuthModal() {
             </button>
             <button
               type="submit"
+              disabled={isSubmitting}
               style={{
                 backgroundColor: '#F6911E',
                 color: '#FFFFFF',
@@ -152,11 +287,11 @@ export default function MetaAdminAuthModal() {
                 borderRadius: '8px',
                 fontSize: '0.86rem',
                 fontWeight: 700,
-                cursor: 'pointer',
+                cursor: isSubmitting ? 'wait' : 'pointer',
                 boxShadow: '0 2px 8px rgba(246, 145, 30, 0.35)'
               }}
             >
-              Desbloquear Meta-Admin
+              {isSubmitting ? 'Verificando...' : 'Autenticar Sesión'}
             </button>
           </div>
         </form>

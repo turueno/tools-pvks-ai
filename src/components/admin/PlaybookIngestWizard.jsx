@@ -1,6 +1,7 @@
 // src/components/admin/PlaybookIngestWizard.jsx
 import React, { useState } from 'react';
 import { synthesizePlaybookFromInput } from '../../playbook/ingest/synthesizerEngine.js';
+import { authorizedFetch } from '../../logic/sync/pvksSyncClient.js';
 
 export default function PlaybookIngestWizard({ isOpen, onClose, onPlaybookSynthesized, isInline = false }) {
   const [step, setStep] = useState(1); // 1: Carga y Parámetros, 2: Síntesis & Curator Studio, 3: Confirmación
@@ -52,7 +53,10 @@ export default function PlaybookIngestWizard({ isOpen, onClose, onPlaybookSynthe
             setStep(2);
             return;
           }
-        } catch {}
+        } catch {
+          /* Si no es JSON estructurado de Playbook, se usa como texto plano */
+          void 0;
+        }
         setFormData(prev => ({ ...prev, rawText: content }));
       };
       reader.readAsText(file);
@@ -76,7 +80,7 @@ export default function PlaybookIngestWizard({ isOpen, onClose, onPlaybookSynthe
     data.append('file', file);
     
     try {
-      const response = await fetch('/api/ingest/extract', {
+      const response = await authorizedFetch('/api/ingest/extract', {
         method: 'POST',
         body: data
       });
@@ -87,9 +91,8 @@ export default function PlaybookIngestWizard({ isOpen, onClose, onPlaybookSynthe
       } else {
         alert(result.error || 'No se pudo extraer texto de este archivo.');
       }
-    } catch (error) {
-      console.error(error);
-      alert('Error de red al intentar subir el archivo para extracción.');
+    } catch {
+      alert('Ha ocurrido un error inesperado. Por favor, intente nuevamente más tarde.');
     } finally {
       setIsProcessing(false);
     }
@@ -189,6 +192,7 @@ HALLAZGOS CLAVE:
     const newPlaybookProject = {
       id,
       tipo: 'etnografico',
+      pilar: 'adhoc',
       titulo: formData.documentTitle || 'Nuevo Playbook Etnográfico',
       cliente: formData.clientName || 'Cliente Provokers',
       vertical: formData.vertical,
@@ -551,7 +555,7 @@ HALLAZGOS CLAVE:
             <div style={{ padding: '1.5rem 1.75rem', overflowY: 'auto', flex: 1, maxHeight: '55vh' }}>
               {activeTabPreview === 'insights' && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-                  {synthesizedResult.dataset.insights.map((ins, idx) => (
+                  {synthesizedResult.dataset.insights.map(ins => (
                     <div key={ins.id} style={{ border: '1px solid #E2E8F0', borderRadius: '14px', padding: '1.25rem', backgroundColor: '#FFFFFF', boxShadow: '0 2px 6px rgba(0,0,0,0.02)' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '8px' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
