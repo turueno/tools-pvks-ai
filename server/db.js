@@ -3,6 +3,7 @@
 // Implementa Cifrado en Reposo AES-256-GCM (Req 2.2), Hashing de Contraseñas PBKDF2 (Req 2.3),
 // Bitácora de Accesos con IP (Req 3.2) y Bitácora de Errores Técnicos (Req 3.1).
 
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -56,14 +57,27 @@ function initFileStore() {
       saveFileStore();
     }
 
-    // Asegurar que la contraseña maestra en reposo esté siempre hasheada con PBKDF2
+    // Asegurar que la contraseña maestra en reposo esté migrada a política segura v2 (PBKDF2-SHA512)
     const currentPass = fileCache.settings?.master_pass;
-    if (!currentPass || currentPass === 'pvks2026') {
+    const isPolicyV2 = Boolean(fileCache.settings?.master_pass_policy_v2);
+    if (!currentPass || currentPass === 'pvks2026' || !String(currentPass).startsWith('PBKDF2$') || !isPolicyV2) {
       fileCache.settings.master_pass = hashPassword(DEFAULT_COMPLIANT_ADMIN_PASS);
+      fileCache.settings.master_pass_policy_v2 = true;
       saveFileStore();
-    } else if (!String(currentPass).startsWith('PBKDF2$')) {
-      fileCache.settings.master_pass = hashPassword(currentPass);
-      saveFileStore();
+      console.log('[DB] Contraseña maestra migrada a política segura v2 (PBKDF2-SHA512).');
+    }
+
+    // Permitir rotación explícita mediante variable de entorno PVKS_RESET_ADMIN_PASS
+    if (process.env.PVKS_RESET_ADMIN_PASS && process.env.PVKS_RESET_ADMIN_PASS.trim().length > 0) {
+      const resetPass = process.env.PVKS_RESET_ADMIN_PASS;
+      const fp = crypto.createHash('sha256').update(resetPass).digest('hex');
+      if (fileCache.settings.reset_env_fingerprint !== fp) {
+        fileCache.settings.master_pass = hashPassword(resetPass);
+        fileCache.settings.master_pass_policy_v2 = true;
+        fileCache.settings.reset_env_fingerprint = fp;
+        saveFileStore();
+        console.log('[DB] Contraseña maestra restablecida mediante PVKS_RESET_ADMIN_PASS.');
+      }
     }
 
     console.log('[DB] Almacén de respaldo local inicializado en:', LOCAL_STORE_FILE);
@@ -249,7 +263,15 @@ export async function getPlaybookDataFromDb(projectId) {
   try {
     if (fs.existsSync(LOCAL_STORE_FILE)) {
       const raw = fs.readFileSync(LOCAL_STORE_FILE, 'utf-8');
-      fileCache = JSON.parse(raw);
+      const parsed = JSON.parse(raw);
+      fileCache = {
+        settings: parsed.settings || fileCache.settings || {},
+        dictionary: parsed.dictionary || {},
+        playbooks: parsed.playbooks || {},
+        tokens: parsed.tokens || [],
+        audit: parsed.audit || [],
+        errors: parsed.errors || []
+      };
     }
   } catch {}
 
@@ -503,25 +525,31 @@ export function getDbStatus() {
 export async function getMasterPassHashFromDb() {
   if (isPostgresActive && pgPool) {
     try {
-      const res = await pgPool.query("SELECT value FROM pvks_settings WHERE key = 'master_pass'");
-      if (res.rows.length > 0) {
-        const val = res.rows[0].value;
-        // Si en Postgres existía una contraseña legada en texto plano, migrarla a PBKDF2 automáticamente
-        if (!String(val).startsWith('PBKDF2$')) {
-          const upgraded = hashPassword(val === 'pvks2026' ? DEFAULT_COMPLIANT_ADMIN_PASS : val);
-          await saveMasterPassToDb(upgraded);
-          return upgraded;
-        }
-        return val;
+      const res = await pgPool.query(
+        "SELECT key, value FROM pvks_settings WHERE key IN ('master_pass', 'master_pass_policy_v2')"
+      );
+      const settingsMap = {};
+      for (const row of res.rows) {
+        settingsMap[row.key] = row.value;
       }
+      const val = settingsMap.master_pass;
+      const isPolicyV2 = settingsMap.master_pass_policy_v2 === 'true';
+      if (!val || !String(val).startsWith('PBKDF2$') || !isPolicyV2) {
+        const upgraded = hashPassword(DEFAULT_COMPLIANT_ADMIN_PASS);
+        await saveMasterPassToDb(upgraded);
+        return upgraded;
+      }
+      return val;
     } catch (e) {
       await recordErrorInDb('DB_MASTER_PASS_READ', e.message);
     }
   }
   const localVal = fileCache.settings?.master_pass;
-  if (!localVal || !String(localVal).startsWith('PBKDF2$')) {
+  if (!localVal || !String(localVal).startsWith('PBKDF2$') || !fileCache.settings?.master_pass_policy_v2) {
     const hashed = hashPassword(DEFAULT_COMPLIANT_ADMIN_PASS);
+    if (!fileCache.settings) fileCache.settings = {};
     fileCache.settings.master_pass = hashed;
+    fileCache.settings.master_pass_policy_v2 = true;
     saveFileStore();
     return hashed;
   }
@@ -541,13 +569,14 @@ export async function saveMasterPassToDb(passwordOrHash) {
 
   if (!fileCache.settings) fileCache.settings = {};
   fileCache.settings.master_pass = hashed;
+  fileCache.settings.master_pass_policy_v2 = true;
   saveFileStore();
 
   if (isPostgresActive && pgPool) {
     try {
       await pgPool.query(`
         INSERT INTO pvks_settings (key, value, updated_at)
-        VALUES ('master_pass', $1, NOW())
+        VALUES ('master_pass', $1, NOW()), ('master_pass_policy_v2', 'true', NOW())
         ON CONFLICT (key) DO UPDATE
         SET value = EXCLUDED.value, updated_at = NOW()
       `, [hashed]);
